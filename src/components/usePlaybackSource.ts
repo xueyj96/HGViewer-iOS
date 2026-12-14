@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, isIos, mediaUrl, offlineMedia, watchedPlaylist, type OfflineEpisode } from "../api";
 import type { Detail, Post } from "../types";
 import { preloadIOSPlayback, type PlaybackStartupTiming } from "./IOSVideoSurface";
-import { useRevisionRecord } from "./useRevisionRecord";
+import { playbackRequests } from "./playbackRequests";
 
 type Candidate = { id: number | undefined; ep: number | undefined };
 type Options = {
@@ -12,6 +12,7 @@ type Options = {
   curEp: number;
   retry: number;
   lineRevision?: number;
+  accountId?: number;
   offlineItems?: OfflineEpisode[];
   offlineByShow: Map<number, OfflineEpisode[]>;
   posts: Record<number, Post>;
@@ -40,20 +41,21 @@ function onlineSource(stream: Stream) {
 }
 
 /** Owns local-first source resolution and bounded adjacent preloads, not playback intent. */
-export function usePlaybackSource({ kind, active, curId, curEp, retry, lineRevision = 0, offlineItems, offlineByShow,
+export function usePlaybackSource({ kind, active, curId, curEp, retry, lineRevision = 0, accountId, offlineItems, offlineByShow,
   posts, detail, candidates, readyToPreload, onError: setErr }: Options) {
   const playKey = `${curId}:${curEp}`;
-  const surfaceKey = `${lineRevision}:${playKey}:${retry}`;
+  const surfaceKey = `${lineRevision}:${accountId}:${playKey}:${retry}`;
   const startupTiming = useMemo<PlaybackStartupTiming>(() => ({ selectedAt: performance.now() }), [surfaceKey, active]);
-  const [playUrls, setPlayUrls] = useRevisionRecord<Stream>(lineRevision);
-  const warmStreams = useMemo(() => new Map<string, { promise: Promise<Stream>; expires: number }>(), [lineRevision]);
+  const streams = useMemo(() => playbackRequests<string, Stream>(8, 30_000), [lineRevision, accountId]);
+  // Expiry applies when selecting a source, never during uninterrupted playback.
+  const [selected, setSelected] = useState<{ key: string; stream: Stream }>();
   const [cacheChoice, setCacheChoice] = useState<{ key: string; episode: OfflineEpisode | null }>();
   const checkCache = isIos && kind === "video" && !offlineItems;
   const cacheReady = !checkCache || cacheChoice?.key === surfaceKey;
   const offlineEpisode = offlineByShow.get(curId)?.find((item) => item.ep === curEp) ||
     (cacheReady && checkCache ? cacheChoice?.episode : undefined);
   const post = posts[curId];
-  const stream = playUrls[playKey];
+  const stream = selected?.key === surfaceKey ? selected.stream : undefined;
   const playUrl = !cacheReady ? "" : offlineEpisode ? offlineMedia(offlineEpisode) : kind === "post"
     ? (post?.video_url ? mediaUrl(post.video_url) : "") : (stream?.url || "");
   const nativeSource = offlineEpisode
@@ -71,6 +73,7 @@ export function usePlaybackSource({ kind, active, curId, curEp, retry, lineRevis
     if (kind !== "video" || !curId || offlineItems) return;
     if (isIos && !active) {
       setCacheChoice(undefined);
+      setSelected(undefined);
       return;
     }
     let alive = true;
@@ -86,40 +89,27 @@ export function usePlaybackSource({ kind, active, curId, curEp, retry, lineRevis
           return;
         }
       }
-      if (playUrls[playKey]) {
-        startupTiming.source = "retained";
-        return;
-      }
       const started = performance.now();
-      const warm = warmStreams.get(playKey);
-      let source: PlaybackStartupTiming["source"] = "fresh";
-      let resolved: Stream;
-      if (warm && warm.expires > Date.now()) {
-        source = "preloaded";
-        resolved = await warm.promise.catch((error) => {
-          if (!alive) throw error;
-          source = "fresh_after_preload_failure";
-          return resolveStream(curId, curEp);
-        });
-      } else {
-        resolved = await resolveStream(curId, curEp);
-      }
+      const load = () => resolveStream(curId, curEp);
+      const request = streams.request(playKey, load);
+      startupTiming.source = request.source;
+      const resolved = await request.promise.catch((error) => {
+        if (!alive || request.source !== "preloaded") throw error;
+        startupTiming.source = "fresh_after_preload_failure";
+        return streams.request(playKey, load).promise;
+      });
       if (!alive) return;
-      if (warm && warmStreams.get(playKey) === warm) warmStreams.delete(playKey);
-      startupTiming.source = source;
       startupTiming.resolveMs = performance.now() - started;
-      setPlayUrls((m) => ({ ...m, [playKey]: resolved }));
+      setSelected({ key: surfaceKey, stream: resolved });
     };
     void resolve().catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kind, curId, curEp, retry, isIos && active, lineRevision]);
+  }, [kind, curId, curEp, retry, isIos && active, lineRevision, accountId]);
 
   useEffect(() => {
     if (!readyToPreload) return;
     let alive = true;
-    const keep = new Set([playKey, ...candidates.map(({ id, ep }) => `${id}:${ep}`)]);
-    for (const key of warmStreams.keys()) if (!keep.has(key)) warmStreams.delete(key);
     const preload = async ({ id, ep }: typeof candidates[number], priority: number) => {
       if (!alive || document.hidden || !id || !ep) return;
       if (kind === "post") {
@@ -135,12 +125,8 @@ export function usePlaybackSource({ kind, active, curId, curEp, retry, lineRevis
         await preloadIOSPlayback({ kind: "offline", id, ep, mp4: local.mp4 });
       } else if (!offlineItems) {
         const key = `${id}:${ep}`;
-        const cached = warmStreams.get(key);
-        const promise = playUrls[key] ? Promise.resolve(playUrls[key]) :
-          cached && cached.expires > Date.now() ? cached.promise : resolveStream(id, ep);
-        warmStreams.set(key, { promise, expires: Date.now() + 30_000 });
         try {
-          const source = await promise;
+          const source = await streams.request(key, () => resolveStream(id, ep), true).promise;
           if (alive && !document.hidden) {
             await preloadIOSPlayback(onlineSource(source), {
               prefetchSegment: priority < 2,
@@ -148,7 +134,7 @@ export function usePlaybackSource({ kind, active, curId, curEp, retry, lineRevis
             });
           }
         } catch {
-          if (warmStreams.get(key)?.promise === promise) warmStreams.delete(key);
+          // The next selection can retry a failed speculative request.
         }
       }
     };
@@ -159,11 +145,11 @@ export function usePlaybackSource({ kind, active, curId, curEp, retry, lineRevis
       })();
     }, 450);
     return () => { alive = false; window.clearTimeout(timer); };
-  }, [readyToPreload, kind, curId, playKey, candidates, offlineByShow, offlineItems, posts, playUrls, warmStreams]);
+  }, [readyToPreload, kind, curId, playKey, candidates, offlineByShow, offlineItems, posts, streams]);
 
   const invalidateCurrentSource = () => {
-    warmStreams.delete(playKey);
-    setPlayUrls(({ [playKey]: _discard, ...remaining }) => remaining);
+    streams.invalidate(playKey);
+    setSelected(undefined);
   };
   return { stream, playUrl, nativeSource, offlineEpisode, invalidateCurrentSource, startupTiming };
 }

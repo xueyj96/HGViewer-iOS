@@ -84,9 +84,50 @@ await test("cache screens share one read and one polling timer with idempotent r
   const a = f.store.retain(), b = f.store.retain();
   await flush(); assert(f.reads.length === 1, "parallel initial reads");
   f.reads[0].resolve(state(1)); await flush();
-  assert(f.timers.size === 1 && [...f.timers.values()][0].delay === 1800, "idle poll budget changed");
+  assert(f.timers.size === 1 && [...f.timers.values()][0].delay === 6000, "idle poll budget changed");
   a(); a(); assert(f.timers.size === 1, "duplicate release consumed another reader");
   b(); assert(f.timers.size === 0, "last reader leaked timer");
+});
+await test("hidden cache views suspend reads and share a fresh foreground read", async () => {
+  const f = offlineFixture();
+  const a = f.store.retain(), b = f.store.retain();
+  const hidden = (value: boolean) => {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  try {
+    await flush();
+    hidden(true);
+    f.reads[0].resolve(state(1)); await flush();
+    assert(!f.store.getSnapshot().state && !f.timers.size, "hidden poll leaked");
+    hidden(false); await flush();
+    assert(f.reads.length === 2, "resume did not share a read");
+    const busy = state(2);
+    busy.jobs = [{ running: true }] as OfflineState["jobs"];
+    f.reads[1].resolve(busy); await flush();
+    assert(f.timers.size === 1 && [...f.timers.values()][0].delay === 700, "active cadence changed");
+    hidden(true); assert(!f.timers.size, "timer retained in background");
+    a(); b(); hidden(false); await flush();
+    assert(f.reads.length === 2, "retired views resumed polling");
+  } finally {
+    a(); b(); delete (document as unknown as { hidden?: boolean }).hidden;
+  }
+});
+for (const leave of [false, true]) await test(`pending resume is cancelled on ${leave ? "release" : "second hide"}`, async () => {
+  const f = offlineFixture(), release = f.store.retain();
+  const hide = (value: boolean) => {
+    Object.defineProperty(document, "hidden", { configurable: true, value });
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  try {
+    await flush();
+    hide(true); hide(false);
+    if (leave) release(); else hide(true);
+    f.reads[0].resolve(state(1)); await flush();
+    assert(f.reads.length === 1 && !f.timers.size, "queued resume ran without a visible reader");
+  } finally {
+    release(); delete (document as unknown as { hidden?: boolean }).hidden;
+  }
 });
 await test("post-mutation refresh never publishes or reuses an older in-flight snapshot", async () => {
   const f = offlineFixture();

@@ -52,11 +52,18 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
       logLine(`[api] ${cmd} → 服务响应格式异常`);
       throw new Error("服务返回的数据格式异常，请稍后重试");
     }
-    logLine(`[api] ${cmd} → ${msg}`);
-    if (/timed out|timeout|请求超时/i.test(msg)) throw new Error("连接超时，请重试或在设置里检测线路");
-    if (/error sending request|tls handshake|dns 解析|tunnel/i.test(msg)) {
-      throw new Error("无法连接当前线路，请检查网络或在设置里检测线路");
+    const connectionMessage = /\btunnel\b|proxy (?:connect|error|authentication)|代理连接/i.test(msg)
+      ? "VPN 或代理连接失败"
+      : /timed out|\btimeout\b|请求超时/i.test(msg)
+        ? "连接超时"
+        : /error sending request|tls handshake|dns (?:解析|error)|connection (?:refused|reset)|network is unreachable|无法连接当前线路/i.test(msg)
+          ? "网络连接失败"
+          : undefined;
+    if (connectionMessage) {
+      logLine(`[api] ${cmd} → ${connectionMessage}`);
+      throw new Error(connectionMessage);
     }
+    logLine(`[api] ${cmd} → ${msg}`);
     throw new Error(msg.length > 140 ? `${msg.slice(0, 140)}…` : msg);
   }
 }

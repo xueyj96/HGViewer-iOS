@@ -7,6 +7,7 @@ import { useToastFeedback } from "../src/components/useToastFeedback";
 import { useOfflineStatus } from "../src/components/useOfflineStatus";
 import { CommentsPanel } from "../src/components/Panels";
 import { AppProvider } from "../src/store";
+import Home from "../src/pages/Home";
 import { api, isIos } from "../src/api";
 import type { CommentPage } from "../src/types";
 import CoverActionMenu from "../src/components/CoverActionMenu";
@@ -40,6 +41,44 @@ async function test(name:string,fn:()=>Promise<void>){try{await render(null,true
 await test("silent mount and ordinary empty content never gain a success toast",async()=>{
  await render(<><Feedback message=""/><PageStatus title="还没有收藏"/></>);
  assert(snapshot.length===0,"silent state created feedback");
+});
+await test("home shows one short connection notice and keeps retry available", async () => {
+ const browser = window as unknown as { __TAURI_INTERNALS__?: { invoke: (command: string) => Promise<unknown> } };
+ const previous = browser.__TAURI_INTERNALS__;
+ const cases = [
+  ["error sending request for url (https://example.invalid/) ← client error (Connect) ← tunnel error: failed to create underlying connection", "VPN 或代理连接失败", true],
+  ["请求超时", "连接超时", false],
+  ["connection refused", "网络连接失败", false],
+ ] as const;
+ try {
+  for (const [error, expected, checkRetry] of cases) {
+   let calls = 0;
+   browser.__TAURI_INTERNALS__ = { invoke: async command => {
+    if (command === "api_feed" && ++calls === 1) throw error;
+    if (command === "api_feed") return { items: [] };
+    if (command === "app_boot") return { user: null, strict_security: true };
+    return null;
+   } };
+   await render(<AppProvider><Home active bottomInset={0}/><ToastHost/></AppProvider>, true);
+   assert(container.querySelector('[role="alert"]')?.textContent === expected, "missing inline error");
+   assert(!document.querySelector(".hg-toast"), "toast overlaps home recovery actions");
+   const buttons = Array.from(container.querySelectorAll("button"));
+   const retry = buttons.find(button => button.textContent === "重试");
+   assert(retry && buttons.some(button => button.textContent === "查看线路"), "recovery actions missing");
+   for (const button of buttons.filter(b => b === retry || b.textContent === "查看线路")) {
+    const rect = button.getBoundingClientRect();
+    assert(button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2)), "blocked recovery action");
+   }
+   if (checkRetry) {
+    await act(async () => retry?.click());
+    await wait();
+    assert(calls === 2 && container.textContent?.includes("暂时没有可播放的内容"), "retry did not reload home");
+   }
+  }
+ } finally {
+  await render(null, true);
+  browser.__TAURI_INTERNALS__ = previous;
+ }
 });
 await test("one existing error is delivered once across StrictMode and progress rerenders",async()=>{
  await render(<><Feedback message="读取失败"/><span>0%</span></>);assert(snapshot.length===1,"missing or StrictMode duplicated feedback");
@@ -111,10 +150,13 @@ await test("error details move outside content while retry remains usable after 
  await clear();const retry=container.querySelector<HTMLButtonElement>("button")!;await act(async()=>retry.click());
  assert(retried===1 && snapshot.length===0,"retry disappeared with toast");
 });
-await test("playback failure uses the same exit and keeps its retry/loading semantics",async()=>{
+await test("playback failure keeps one card with an unboxed retry and no toast",async()=>{
  let retried=0;await render(<PlaybackError message="播放源失效" onRetry={()=>{retried++;}}/>);
- assert(snapshot.length===1 && !container.textContent?.includes("播放源失效"),"playback error bypassed common host");
- await act(async()=>container.querySelector<HTMLButtonElement>("button")!.click());assert(retried===1,"playback retry lost");
+ const card=container.querySelector<HTMLElement>('[aria-label="视频暂时无法加载"]')!;
+ const button=card.querySelector<HTMLButtonElement>("button")!;
+ assert(snapshot.length===0 && card.textContent?.includes("播放源失效"),"playback failure draws a toast over its retry card");
+ assert(!button.className.includes("bg-"),"retry button draws another background inside the error card");
+ await act(async()=>button.click());assert(retried===1,"playback retry lost");
  await render(<PlaybackError message="播放源失效" onRetry={()=>{retried++;}} retrying/>);
  assert(container.querySelector<HTMLButtonElement>("button")!.disabled,"retrying no longer disables duplicate retry");
 });

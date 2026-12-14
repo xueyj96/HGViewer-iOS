@@ -81,13 +81,13 @@ try {
       const chrome = document.querySelector(".hg-ios-navigation");
       ++line;
       await act(async () => { store.onLineChanged(); });
-      if (input.kind === "channel") {
-        assert(!calls.some((call) => call.command === command && call.line === line), "hidden channel starts paging under Settings");
+      if (input.kind === "channel" || input.kind === "feed") {
+        assert(!calls.some((call) => call.command === command && call.line === line), "hidden route starts loading under Settings");
       } else assert(calls.some((call) => call.command === command && call.line === line), "remote page reused prior data context");
       assert(document.querySelector(".hg-ios-settings-page") === settings && document.querySelector(".hg-ios-navigation") === chrome, "line change remounted Settings or chrome");
       assert(store.stack[0].key === routeKey && store.stack.length === 2, "navigation identity or stack lost");
       await act(async () => { store.pop(); });
-      if (input.kind === "channel") assert(calls.some((call) => call.command === command && call.line === line), "reactivated channel reused prior line data");
+      if (input.kind === "channel" || input.kind === "feed") assert(calls.some((call) => call.command === command && call.line === line), "reactivated route reused prior line data");
       if (input.kind === "feed") assert(calls.some((call) => call.command === "api_play" && call.line === line), "playback reused the previous line URL");
       results.push({ name, passed: true });
     } catch (error) { results.push({ name, passed: false, error: String(error) }); }

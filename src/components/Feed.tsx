@@ -7,6 +7,7 @@ import { useOfflineAuthor } from "./useOfflineAuthor";
 import PlaybackFeedback from "./PlaybackFeedback";
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, Fragment } from "react";
 import { api, isIos, isMobile, cover, fmt, fmtTime, offlineCover, type OfflineEpisode } from "../api";
+import { playbackRequests } from "./playbackRequests";
 import type { Detail, Episode, Post, VideoCard } from "../types";
 import { useStore } from "../store";
 import type { PlaybackSidebarAction } from "../playbackSidebar";
@@ -61,7 +62,9 @@ export default function Feed({ videoIds, cardsById, startIndex = 0, title = "", 
   const scrollIndex = useRef(startIndex);
   const pageHeight = useRef(0);
   const [epMap, setEpMap] = useState<Record<number, number>>(() => (startEp ? { [videoIds[startIndex]]: startEp } : {}));
-  const [details, setDetails] = useRevisionRecord<Detail>(store.lineRevision);
+  const detailRequests = useMemo(() => playbackRequests<number, Detail>(24, 300_000), [store.lineRevision, user?.id]);
+  const [detailWindow, setDetailWindow] = useState<{ owner: typeof detailRequests; items: Record<number, Detail> }>();
+  const details: Record<number, Detail> = detailWindow?.owner === detailRequests ? detailWindow.items : {};
   const [posts, setPosts] = useRevisionRecord<Post>(store.lineRevision);
 
   const [vsize, setVsize] = useState({ w: 0, h: 0 });
@@ -190,7 +193,7 @@ export default function Feed({ videoIds, cardsById, startIndex = 0, title = "", 
     return [...forward, adjacentShow(videoIds[index - 1]), { id: curId, ep: previousEpisode?.ep_num }];
   }, [mode, videoIds, index, epMap, offlineByShow, curId, nextEpisode?.ep_num, previousEpisode?.ep_num]);
   const { stream, playUrl, nativeSource, offlineEpisode, invalidateCurrentSource, startupTiming } = usePlaybackSource({
-    kind, active, curId, curEp, retry, lineRevision: store.lineRevision, offlineItems, offlineByShow, posts, detail, candidates,
+    kind, active, curId, curEp, retry, lineRevision: store.lineRevision, accountId: user?.id, offlineItems, offlineByShow, posts, detail, candidates,
     readyToPreload: isIos && active && duration > 0 && !paused && !waiting && !err,
     onError: setErr,
   });
@@ -290,21 +293,33 @@ export default function Feed({ videoIds, cardsById, startIndex = 0, title = "", 
 
   /* 拉详情（当前 + 邻接预取） */
   useEffect(() => {
-    if (kind !== "video" || offlineItems) return;
+    if (kind !== "video" || offlineItems || !active) return;
     let alive = true;
     const need = [videoIds[index], videoIds[index + 1], videoIds[index - 1]].filter(Boolean);
-    need.forEach((id) => {
-      if (details[id]) return;
-      api.video(id).then((d) => { if (alive) setDetails((m) => ({ ...m, [id]: d })); }).catch(() => {});
-    });
+    for (const id of need) {
+      const request = detailRequests.request(id, () => api.video(id));
+      void request.promise.then((detail) => {
+        if (!alive) return;
+        setDetailWindow(previous => {
+          const items: Record<number, Detail> = { [id]: detail };
+          if (previous?.owner === detailRequests) {
+            for (const other of need) {
+              if (other !== id && previous.items[other]) items[other] = previous.items[other];
+            }
+          }
+          return { owner: detailRequests, items };
+        });
+      }).catch(() => {});
+    }
     return () => { alive = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kind, index, videoIds, store.lineRevision]);
+  }, [kind, active, offlineItems, index, videoIds, detailRequests]);
 
   /* 吃瓜帖子：直接拿帖子详情（含 video_url） */
   useEffect(() => {
-    if (kind !== "post") return;
+    if (kind !== "post" || !active) return;
     let alive = true;
+    const nearby = new Set(videoIds.slice(Math.max(0, index - 1), index + 2));
+    setPosts(previous => Object.fromEntries(Object.entries(previous).filter(([id]) => nearby.has(Number(id)))));
     [videoIds[index], videoIds[index + 1], videoIds[index - 1]].filter(Boolean).forEach((id) => {
       if (posts[id]) return;
       api.post(id).then((p) => {
@@ -314,7 +329,7 @@ export default function Feed({ videoIds, cardsById, startIndex = 0, title = "", 
     });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kind, index, videoIds, retry, store.lineRevision]);
+  }, [kind, active, index, videoIds, retry, store.lineRevision]);
 
   const onVideoEnded = () => {
     if (offlineItems) {
@@ -323,10 +338,8 @@ export default function Feed({ videoIds, cardsById, startIndex = 0, title = "", 
     }
     if (active && !offlineEpisode && stream?.watchKey) {
       const key = stream.watchKey;
-      toast(`第 ${curEp} 集已播完`, undefined, { label: "保留本集", run: () => {
-        void api.watchSave(key).then(() => {
-          toast("正在保留，可在本地缓存查看", "info");
-        }).catch((e) => toast((e as Error).message || "暂时无法保留", "info"));
+      toast(`第 ${curEp} 集`, undefined, { label: "缓存", run: () => {
+        void api.watchSave(key).catch(() => toast("缓存失败", "info"));
       } });
     }
     if (nextConsecutiveEpisode) pickEp(nextConsecutiveEpisode.ep_num);
@@ -660,6 +673,10 @@ export default function Feed({ videoIds, cardsById, startIndex = 0, title = "", 
         style={{ overscrollBehaviorY: offlineItems ? "none" : undefined, right: isDesktop && panel ? 372 : 0, transition: "right .3s cubic-bezier(.2,0,0,1)" }}>
         {boundaryTravel > 0 && <div aria-hidden style={{ height: boundaryTravel }} />}
         {videoIds.map((vid, i) => {
+          // Keep every snap target, but only mount heavyweight content near the viewport.
+          if (Math.abs(i - index) > 2) {
+            return <section key={vid} aria-hidden className="relative w-full h-full snap-start snap-always overflow-hidden" />;
+          }
           const isActive = i === index;
           const videoUrl = isActive ? playUrl : "";
           const isCached = offlineByShow.has(vid);

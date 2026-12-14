@@ -76,7 +76,7 @@ function episodeTimeRemaining(seconds?: number | null) {
   return `本集约 ${Math.ceil(seconds / 3600)} 小时`;
 }
 
-export function DownloadProgressCard({ job, disabled, onToggle }: {
+export function DownloadProgress({ job, disabled, onToggle }: {
   job: OfflineJob; disabled: boolean; onToggle: () => void;
 }) {
   const isCapture = job.watch_key != null;
@@ -84,23 +84,21 @@ export function DownloadProgressCard({ job, disabled, onToggle }: {
   const counts = job.total > 0 ? `${job.done} / ${job.total}` : undefined;
   const idle = !job.running || job.stopping;
   const eta = idle ? undefined : episodeTimeRemaining(job.episode_eta_seconds);
-  const note = [idle && downloadStatus(job), eta || counts].filter(Boolean).join(" · ");
-  return <button type="button" aria-label={action}
-    aria-description={[downloadStatus(job), counts && `已完成 ${counts} 集`, eta].filter(Boolean).join(" · ")}
-    disabled={disabled || job.stopping}
-    onClick={onToggle}
-    className="flex min-h-14 w-full items-center gap-3 rounded-(--r-md) bg-s2 px-2 py-2 text-left pressable disabled:opacity-60">
-    <span className="min-w-0 flex-1">
-      {counts || !idle
-        ? <DownloadTrack fraction={downloadFraction(job)} muted={idle} />
-        : <span className="text-xs text-mut">{downloadStatus(job)}</span>}
-    </span>
-    {note && (counts || !idle) && <span aria-hidden="true"
-      className="shrink-0 whitespace-nowrap text-[11px] tabular-nums text-mut">{note}</span>}
-    <span className="grid size-8 shrink-0 place-items-center rounded-full bg-primary/15 text-primary">
-      {job.paused ? <IPlayF size={14} aria-hidden="true" /> : isCapture
-        ? <span aria-hidden="true" className="size-2.5 rounded-xs bg-current" />
-        : <IPauseF size={14} aria-hidden="true" />}
-    </span>
-  </button>;
+  const note = idle ? downloadStatus(job) : eta;
+  return <div className="flex items-center gap-2">
+    <div className="min-w-0 flex-1 space-y-1">
+      {(counts || !idle) && <DownloadTrack fraction={downloadFraction(job)} muted={idle} />}
+      {note && <p className="text-[11px] leading-4 tabular-nums text-mut">{note}</p>}
+    </div>
+    <button type="button" aria-label={action}
+      aria-description={[downloadStatus(job), counts && `本次已完成 ${counts} 集`, eta].filter(Boolean).join(" · ")}
+      disabled={disabled || job.stopping} onClick={onToggle}
+      className="grid size-11 shrink-0 place-items-center rounded-(--r-sm) pressable disabled:opacity-60">
+      <span className="grid size-9 place-items-center rounded-(--r-sm) bg-primary/15 text-primary">
+        {job.paused ? <IPlayF size={14} aria-hidden="true" /> : isCapture
+          ? <span aria-hidden="true" className="size-2.5 rounded-xs bg-current" />
+          : <IPauseF size={14} aria-hidden="true" />}
+      </span>
+    </button>
+  </div>;
 }

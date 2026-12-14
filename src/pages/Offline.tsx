@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { api, isIos, offlineCover, type OfflineEpisode, type OfflineShow } from "../api";
 import { IChevR, IClock, IDownload, IRefresh, ITrash } from "../icons";
-import { CompactDownloadButton, DownloadProgressCard, EpisodeDownloadLabel, downloadFraction, downloadNetworkSpeed, downloadSpeed, downloadStatus, episodeDownloadPercent } from "../components/DownloadControls";
+import { CompactDownloadButton, DownloadProgress, EpisodeDownloadLabel, downloadFraction, downloadNetworkSpeed, downloadSpeed, downloadStatus, episodeDownloadPercent } from "../components/DownloadControls";
 import { ShowCoverCard, ShowCoverGrid } from "../components/ShowCoverGrid";
 import { useIOSCoverMenu, type DownloadAction } from "../components/IOSCoverMenu";
 import { useOfflineStatus } from "../components/useOfflineStatus";
@@ -25,14 +25,14 @@ export default function Offline({ onBack, active, ...selection }: OfflineSelecti
   const scroll = useRef<HTMLDivElement>(null);
   return <CachePageFrame onBack={onBack} scroll={scroll}
     title={(isIos || selection.episodes === undefined ? selection.title : undefined) || "本地缓存"}>
-    <OfflineLibrary {...selection} active={active} scroll={scroll} />
+    <OfflineLibrary {...selection} active={active} scroll={scroll} titleInHeader={!!selection.title} />
   </CachePageFrame>;
 }
 
 export function OfflineLibrary({ id, title, episodes, active = true, wide = false, scroll,
-  initialItems, initialShow, onPlayEpisode, onItemsChange, onDeleteEpisode }: OfflineSelection & {
+  initialItems, initialShow, titleInHeader = false, onPlayEpisode, onItemsChange, onDeleteEpisode }: OfflineSelection & {
   active?: boolean; wide?: boolean; scroll?: RefObject<HTMLDivElement | null>;
-  initialItems?: OfflineEpisode[]; initialShow?: OfflineShow;
+  initialItems?: OfflineEpisode[]; initialShow?: OfflineShow; titleInHeader?: boolean;
   onPlayEpisode?: (ep: number, items: OfflineEpisode[]) => void;
   onItemsChange?: (items: OfflineEpisode[]) => void;
   onDeleteEpisode?: (id: number, ep?: number) => Promise<void>;
@@ -148,7 +148,7 @@ export function OfflineLibrary({ id, title, episodes, active = true, wide = fals
   }, "downloads");
 
   const detailProgress = detailJob && (
-    <DownloadProgressCard job={detailJob} disabled={busy} onToggle={() => {
+    <DownloadProgress job={detailJob} disabled={busy} onToggle={() => {
       if (detailJob.paused) void run(() => api.offlineResume(detailJob.id));
       else if (detailJob.watch_key != null) void run(() => api.offlineStop(detailJob.id));
       else void run(() => api.offlinePause(detailJob.id));
@@ -187,38 +187,41 @@ export function OfflineLibrary({ id, title, episodes, active = true, wide = fals
       缓存整部
     </CompactDownloadButton>
   );
+  const showDetails = id !== undefined && !selectingEpisodes;
+  const summaryHeading = showDetails && !titleInHeader
+    ? title || saved[0]?.title || detailJob?.title || "离线剧集"
+    : undefined;
+  const summaryCover = showDetails && show?.cover && id !== undefined ? offlineCover(id) : undefined;
   const overlayHost = scroll?.current?.parentElement;
   const cancelDelete = () => setPendingDelete(undefined);
 
   return (
     <div ref={content} className="space-y-2" data-hg-offline-show={id}>
-      {id !== undefined && episodes === undefined && (
-        <section aria-label="离线作品" className="hg-ios-content-card flex items-center gap-3 rounded-(--r-md) bg-s2 p-3">
-          {show?.cover && <div className="hg-ios-detail-cover relative aspect-[3/4] w-[64px] shrink-0 overflow-hidden rounded-(--r-sm) bg-s3">
-            <Img src={offlineCover(id)} raw eager />
-          </div>}
-          <h2 className="min-w-0 flex-1 text-sm font-semibold leading-snug text-on [overflow-wrap:anywhere]">
-            {title || saved[0]?.title || detailJob?.title || "离线剧集"}
-          </h2>
-        </section>
-      )}
-      {(cacheSummary || selectingEpisodes || detailProgress) && (
-        <section aria-label="缓存信息" className={`flex flex-col gap-1 ${cacheCard}`}>
-          {(cacheSummary || selectingEpisodes) && <div className="flex min-h-9 flex-wrap items-center justify-between gap-2 px-2 text-xs tabular-nums">
-            <span className="flex flex-wrap items-baseline gap-x-2 gap-y-1 whitespace-nowrap">
-              <span className="font-semibold text-on">{cacheSummary}</span>
-              {speed && <span className="inline-flex gap-2 text-mut">
-                <span>{speed}</span>
-                {networkSpeed && <span>{networkSpeed}</span>}
+      {(summaryHeading || summaryCover || cacheSummary || selectingEpisodes || detailProgress) && (
+        <section aria-label="缓存信息" className="hg-ios-content-card flex items-center gap-3 rounded-(--r-md) bg-s2 p-3">
+          {summaryCover && (
+            <div className="relative aspect-[3/4] w-12 shrink-0 overflow-hidden rounded-(--r-sm) bg-s3">
+              <Img src={summaryCover} raw eager />
+            </div>
+          )}
+          <div className="min-w-0 flex-1">
+            {summaryHeading && <h2 className="mb-1 text-sm font-semibold leading-snug text-on [overflow-wrap:anywhere]">
+              {summaryHeading}
+            </h2>}
+            {(cacheSummary || selectingEpisodes) && <div className="flex min-h-7 flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums">
+              {cacheSummary && <span className="whitespace-nowrap font-semibold text-on">{cacheSummary}</span>}
+              {speed && <span className="flex flex-wrap gap-x-2 gap-y-1 text-mut">
+                <span className="whitespace-nowrap">{speed}</span>
+                {networkSpeed && <span className="whitespace-nowrap">{networkSpeed}</span>}
               </span>}
-            </span>
-            {cacheBytes !== undefined && <span className="shrink-0 text-mut">{cacheSize(cacheBytes)}</span>}
-            {selectingEpisodes && <div className="ml-auto flex shrink-0 flex-wrap justify-end gap-1">
-              {cacheWholeShow}
-              {backgroundAction}
+              {cacheBytes !== undefined && <span className="ml-auto shrink-0 whitespace-nowrap text-mut">{cacheSize(cacheBytes)}</span>}
+              {selectingEpisodes && <div className="ml-auto flex flex-wrap justify-end gap-1">
+                {cacheWholeShow}
+                {backgroundAction}
+              </div>}
             </div>}
-          </div>}
-          {detailProgress}
+            {detailProgress}
+          </div>
         </section>
       )}
       {readError && <ErrorStatus message="缓存读取失败" notify={false} onRetry={() => void refresh().catch(() => {})} />}
@@ -324,7 +327,7 @@ export function OfflineLibrary({ id, title, episodes, active = true, wide = fals
               return <button type="button" key={ep} data-hg-menu-card={cached ? id : undefined} data-hg-menu-episode={cached ? ep : undefined}
                 className={`${episodeButton(cached)} min-h-11`}
                 aria-label={cached ? `播放第 ${ep} 集，已缓存` : `缓存第 ${ep} 集，未缓存`}
-                aria-description={cached && isIos ? "长按可删除缓存" : percent !== undefined ? `已下载 ${percent}%` : undefined}
+                aria-description={cached && isIos && canDeleteEpisode ? "长按可删除缓存" : percent !== undefined ? `已下载 ${percent}%` : undefined}
                 disabled={!cached && detailEnqueueBlocked}
                 onContextMenu={(event) => {
                   if (!cached || !canDeleteEpisode) return;

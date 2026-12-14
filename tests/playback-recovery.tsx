@@ -13,10 +13,12 @@ function Probe() { store = useStore(); return null; }
 const video = { id: 41, title: '恢复测试', cover: '', tags: [], score: 8, episode_count: 1, total_episodes: 1,
   episodes: [{ ep_num: 1, title: '第一集', duration: 60, status: 1 }], counts: { like: 0, collect: 0, comment: 0, hot: 0 } };
 const page = { items: [video], pagination: { page: 1, pages: 1, size: 20, total: 1 } };
-type Native = { time: number; playing: boolean; failed: boolean; frameMissing?: boolean; seekCannotRestore?: boolean };
+type Native = { time: number; playing: boolean; failed: boolean; ended?: boolean; frameMissing?: boolean; seekCannotRestore?: boolean };
 let resolves = 0, failNextOpens = 0, firstPosition = 24, mountKey = 0;
 let holdResolution = false, finishResolution: (() => void) | undefined;
 let holdFirstFrame = false;
+let rejectWatchSave = false;
+const savedWatchKeys: number[] = [];
 let holdDetail = false, finishDetail: (() => void) | undefined;
 const listCover = "https://fixture.invalid/list-cover.jpg";
 let finishPreload: (() => void) | undefined;
@@ -50,6 +52,11 @@ browser.__TAURI_INTERNALS__ = { invoke: async (command, args = {}) => {
     return { id: 41, ep_num: 1, video_url: `https://fixture.invalid/stream-${generation}.m3u8` };
   }
   if (command === 'watch_begin') return resolves;
+  if (command === 'watch_save') {
+    savedWatchKeys.push(Number(args.key));
+    if (rejectWatchSave) throw new Error('这集的临时缓存已清理，请从选集重新缓存');
+    return;
+  }
   if (command === 'offline_status') return { items: [], jobs: [], shows: {}, recent: [], bytes: 0 };
   if (command === 'offline_download_settings') return { limit: 4, segments: 4, allow_background: false };
   if (command === 'line_state') return { base: 'https://fixture.invalid', default: 'https://fixture.invalid', fixed: [] };
@@ -95,7 +102,7 @@ browser.__TAURI_INTERNALS__ = { invoke: async (command, args = {}) => {
       }
     }
     return { time: state?.time ?? 0, duration: 60, width: 1080, height: 1920,
-      status: state?.failed ? -1 : state?.playing ? (holdFirstFrame && state.frameMissing ? 3 : 2) : 1, ready: state?.failed || state?.frameMissing ? 0 : 1, app_state: 0,
+      status: state?.failed ? -1 : state?.ended ? 4 : state?.playing ? (holdFirstFrame && state.frameMissing ? 3 : 2) : 1, ready: state?.failed || state?.frameMissing ? 0 : 1, app_state: 0,
       first_hls_media_response: joinNativePreload ? { requestMs: 7, bytes: 8000,
         watch: { queueMs: 0, cacheLookupMs: 1, upstreamReadMs: 4, recordMs: 2, cacheHit: false, prefetchHit: false,
           network: { queueMs: 1, attempts: 1, responseHeadersMs: 1, firstBodyByteMs: 1, remainingBodyMs: 1 } } } : undefined,
@@ -147,6 +154,28 @@ const run = async (name: string, fn: () => Promise<void>) => {
   catch (error) { results.push({ name, passed: false, error: String(error) }); }
 };
 try {
+  await run('end-of-episode download offers a short action and only reports rejection', async () => {
+    try {
+      for (const reject of [false, true]) {
+        await fresh(false);
+        rejectWatchSave = reject;
+        savedWatchKeys.length = 0;
+        const opened = latestOpen();
+        const watchKey = (opened.source as {watch_key?: number}).watch_key;
+        check(watchKey, 'episode had no temporary cache key');
+        sessions.get(opened.token)!.ended = true;
+        await until(() => !!document.querySelector('.hg-toast-action'), 'cache action did not appear');
+        const action = document.querySelector<HTMLButtonElement>('.hg-toast-action')!;
+        check(action.textContent === '缓存' && action.previousElementSibling?.textContent === '第 1 集', 'cache prompt was not concise');
+        await act(async () => action.click());
+        check(savedWatchKeys.length === 1 && savedWatchKeys[0] === watchKey, 'action submitted the wrong temporary cache');
+        const feedback = Array.from(document.querySelectorAll('.hg-toast')).map(item => item.textContent);
+        check(reject ? feedback.length === 1 && feedback[0] === '缓存失败' : feedback.length === 0, 'cache submission produced incorrect playback feedback');
+      }
+    } finally {
+      rejectWatchSave = false;
+    }
+  });
   for (const playing of [false, true]) await run(`fresh online address restores progress and ${playing ? 'playing' : 'paused'} intent with fixed chrome`, async () => {
     await fresh(playing);
     const before = resolves, originalURL = latestOpen().source.url;
@@ -211,12 +240,16 @@ try {
       const image = poster()!.querySelector('img')!;
       check(decodeURIComponent(image.src).includes(listCover), 'feed did not use the list cover');
       check(getComputedStyle(poster()!).visibility === 'visible', 'poster hidden before address resolution');
+      const section = poster()!.closest('section')!;
+      const scrim = section.querySelector<HTMLElement>('.hg-ios-caption-scrim')!;
+      const uncovered = section.getBoundingClientRect().bottom - scrim.getBoundingClientRect().bottom;
       holdResolution = false;
       await act(async () => finishResolution!());
       await until(() => !!document.querySelector('.hg-native-video'), 'native video did not mount');
       check(poster()?.querySelector('img') === image && getComputedStyle(poster()!).visibility === 'visible', 'poster was replaced before first frame');
       sessions.get(latestOpen().token)!.frameMissing = false;
       await until(() => getComputedStyle(poster()!).visibility === 'hidden', 'poster covered the ready native layer');
+      check(Math.abs(uncovered) < 1, `caption scrim ends ${uncovered}px before the poster edge`);
     } finally {
       holdDetail = false;
       holdFirstFrame = false;
@@ -330,6 +363,23 @@ try {
     } finally {
       finishPreload?.();
       await pending;
+    }
+  });
+  await run("long feeds preserve snap targets with bounded mounted pages", async () => {
+    await fresh(false);
+    await act(async () => store.setTab("profile"));
+    const videoIds = Array.from({ length: 500 }, (_, i) => i + 41);
+    await act(async () => store.push({ kind: "feed", videoIds, index: 250, title: "列表" }));
+    await wait(350);
+    const el = [...document.querySelectorAll<HTMLElement>(".hg-native-feed-scroll")].find(node => node.children.length === 500)!;
+    check(!!el && el.clientHeight > 0, "lost scroll targets");
+    for (const page of [250, 499, 0]) {
+      el.scrollTop = page * el.clientHeight;
+      el.dispatchEvent(new Event("scroll"));
+      await wait(150);
+      check(el.children[page].childElementCount > 0, "current page was blank");
+      check(el.querySelectorAll(":scope > section:not(:empty)").length <= 5, "distant content retained");
+      check(Math.abs(el.scrollHeight - 500 * el.clientHeight) < 2, "scroll geometry changed");
     }
   });
   for (const context of [false, true]) await run(`both forward candidates request a segment in entry-point order (${context})`, async () => {

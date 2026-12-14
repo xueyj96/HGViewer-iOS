@@ -57,11 +57,17 @@ export function LoadingStatus({ variant = "initial", label = "正在加载" }: {
 export function PlaybackError({ message, title = "视频暂时无法加载", onRetry, retrying }: {
   message?: string; title?: string; onRetry?: () => void; retrying?: boolean;
 }) {
-  useToastFeedback(message && message !== title ? `${title}：${message}` : title);
-  return <div className="hg-ios-feed-error pointer-events-none absolute inset-0 z-20 grid place-items-center px-4">
-    <div className="pointer-events-auto flex max-w-full flex-col items-center gap-2 rounded-(--r-md) bg-black/70 px-4 py-3 text-center text-white" role="group" aria-label={title}>
+  const detail = message && message !== title
+    ? message.replace(/，请稍后重试$/, "")
+    : undefined;
+  return <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center px-4">
+    <div className="pointer-events-auto flex w-fit max-w-[min(100%,18rem)] items-center gap-3 rounded-(--r-md) bg-black/70 px-3 text-white" role="group" aria-label={title}>
+      <div role="alert" className="min-w-0 py-2.5 text-[13px] font-semibold leading-5">
+        {title}
+        {detail && <p className="text-[11px] font-normal leading-4 text-white/75 [overflow-wrap:anywhere]">{detail}</p>}
+      </div>
       {onRetry && <button type="button" disabled={retrying}
-        className="min-h-11 min-w-11 rounded-(--r-ctl) bg-white/15 px-3 text-xs font-semibold text-white pressable disabled:opacity-60"
+        className="min-h-11 min-w-11 shrink-0 rounded-(--r-ctl) px-1 text-xs font-semibold text-white pressable disabled:opacity-60"
         onClick={onRetry}>{retrying ? "加载中…" : "重试"}</button>}
     </div>
   </div>;

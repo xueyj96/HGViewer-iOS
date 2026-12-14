@@ -446,6 +446,12 @@ html.theme-light .plat-ios {
   height: var(--ios-media-icon-size);
 }
 
+/* The caption clears the floating bar, while its gradient shades the full media edge. */
+.plat-ios .hg-ios-caption-scrim {
+  bottom: calc(0px - var(--ios-navigation-reserve));
+  height: calc(var(--ios-caption-scrim-rise, 190px) + var(--ios-navigation-reserve));
+}
+
 .plat-ios .hg-ios-caption-title {
   padding-inline: var(--ios-browse-start) var(--ios-browse-end);
 }
@@ -1036,15 +1042,6 @@ html:has(.hg-native-video.is-ready) body,
   filter: drop-shadow(0 1px 3px rgba(0, 0, 0, .65));
 }
 
-.plat-ios .hg-ios-feed-error {
-  pointer-events: none;
-}
-
-.plat-ios .hg-ios-feed-error > div {
-  pointer-events: auto;
-  border-radius: var(--ios-group-radius);
-}
-
 .plat-ios .hg-ios-inline-controls {
   pointer-events: none;
 }
@@ -1428,7 +1425,7 @@ html:has(.hg-native-video.is-ready) body,
 
 @media (orientation: landscape) {
   .plat-ios :is(.hg-home-video, .hg-ios-back-frame) .hg-ios-caption-scrim {
-    height: 64px;
+    --ios-caption-scrim-rise: 64px;
   }
 }
 

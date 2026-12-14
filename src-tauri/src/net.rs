@@ -506,7 +506,84 @@ fn edge_redirect_target(
     network_policy::redirect_target(current, location)
 }
 
-/// 业务请求：走边缘信封。
+fn is_public_catalog_read(method: &str, path: &str) -> bool {
+    if method != "GET" {
+        return false;
+    }
+    let route = path.split('?').next().unwrap_or_default();
+    let is_id = |id: &str| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
+    match route.split('/').collect::<Vec<_>>().as_slice() {
+        ["", "api", "videos" | "search" | "posts"] => true,
+        ["", "api", "ranks", "hot" | "recommend" | "potential"] => true,
+        ["", "api", "videos" | "posts", id] => is_id(id),
+        ["", "api", "videos", id, "comments"] => is_id(id),
+        ["", "api", "videos", "category", "ai-duanju" | "ai-manju"] => true,
+        _ => false,
+    }
+}
+
+async fn read_public_catalog(origin: &str, path: &str) -> Result<Value, String> {
+    let origin = normalize_base(origin).ok_or("业务请求必须使用安全 HTTPS 线路")?;
+    let referer = format!("{origin}/");
+    let response = get(
+        &format!("{origin}{path}"),
+        Duration::from_secs(7),
+        Some("application/json"),
+        Some(&referer),
+    )
+    .await?;
+    read_api_response(response).await
+}
+
+/// Direct same-origin requests for the sites' playback and account endpoints.
+async fn direct_api(
+    origin: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&Value>,
+    token: Option<&str>,
+) -> Result<Value, String> {
+    let origin = normalize_base(origin).ok_or("业务请求必须使用安全 HTTPS 线路")?;
+    if token.is_some() && !trusted_auth_origin(&origin) {
+        return Err("当前线路仅供游客浏览".into());
+    }
+    let (target, client) = client_for(&format!("{origin}{path}")).await?;
+    let mut request = client
+        .request(method, target)
+        .timeout(Duration::from_secs(10))
+        .header("Accept", "application/json")
+        .header("Referer", format!("{origin}/"));
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    // The shared client has redirects disabled. Never relay a password or token.
+    let response = request.send().await.map_err(|error| err_text(&error))?;
+    if response.status().is_redirection() {
+        return Err("业务接口重定向已拒绝".into());
+    }
+    read_api_response(response).await
+}
+
+fn direct_account_method(origin: &str, method: &str, path: &str) -> Option<reqwest::Method> {
+    if !trusted_auth_origin(origin) {
+        return None;
+    }
+    match (method, path) {
+        (
+            "POST",
+            "/api/account/loginByPassword"
+            | "/api/account/registerByPassword"
+            | "/api/account/logout",
+        ) => Some(reqwest::Method::POST),
+        ("GET", "/api/account/me") => Some(reqwest::Method::GET),
+        _ => None,
+    }
+}
+
+/// 公开目录使用游客 GET，其他业务保留原有边缘信封。
 pub async fn edge(
     origin: &str,
     method: &str,
@@ -514,6 +591,15 @@ pub async fn edge(
     body: Option<Value>,
     token: Option<&str>,
 ) -> Result<Value, String> {
+    if token.is_none() && body.is_none() && is_public_catalog_read(method, path) {
+        return edge_read(|| read_public_catalog(origin, path)).await;
+    }
+    if let Some(direct_method) = direct_account_method(origin, method, path) {
+        match direct_api(origin, direct_method, path, body.as_ref(), token).await {
+            Err(reason) if matches!(reason.as_str(), "HTTP 404" | "HTTP 405") => {}
+            result => return result,
+        }
+    }
     edge_request(origin, method, path, body, token, true).await
 }
 
@@ -548,7 +634,18 @@ pub async fn episode_playback(
     token: Option<&str>,
 ) -> Result<Value, String> {
     let path = format!("/api/videos/{id}/episodes/{ep}/playback");
-    match edge(origin, "POST", &path, Some(json!({})), token).await {
+    let params = json!({});
+    let response = if token.is_none() || trusted_auth_origin(origin) {
+        match direct_api(origin, reqwest::Method::POST, &path, Some(&params), token).await {
+            Err(reason) if matches!(reason.as_str(), "HTTP 404" | "HTTP 405") => {
+                edge(origin, "POST", &path, Some(params), token).await
+            }
+            result => result,
+        }
+    } else {
+        edge(origin, "POST", &path, Some(params), token).await
+    };
+    match response {
         Ok(response) => {
             let playback = normalize_episode_playback(response);
             if playback_url(&playback, "video_url").is_some()
@@ -567,15 +664,7 @@ pub async fn episode_playback(
 
 /// A user-initiated line test checks the same guest endpoint without retries.
 pub async fn probe_feed(origin: &str) -> Result<Value, String> {
-    edge_request(
-        origin,
-        "GET",
-        "/api/videos?page=1&size=1",
-        None,
-        None,
-        false,
-    )
-    .await
+    read_public_catalog(origin, "/api/videos?page=1&size=1").await
 }
 
 async fn edge_request(
@@ -651,28 +740,32 @@ async fn edge_request(
                     next = edge_redirect_target(&target, status.as_u16(), location, guest_get)?;
                     continue;
                 }
-                if status.as_u16() == 401 || status.as_u16() == 403 {
-                    return Err("401".to_string());
-                }
-                if !status.is_success() {
-                    return Err(format!("HTTP {}", status.as_u16()));
-                }
-                let text = resp.text().await.map_err(|e| err_text(&e))?;
-                if text.trim().is_empty() {
-                    return Ok(Value::Null);
-                }
-                return serde_json::from_str::<Value>(&text)
-                    .map_err(|_| "服务返回的数据格式异常，请稍后重试".to_string());
+                return read_api_response(resp).await;
             }
             Err("重定向次数超过限制".into())
         }
     };
-    let value = if allow_retry && method.eq_ignore_ascii_case("GET") && body.is_none() {
-        edge_read(request).await?
+    if allow_retry && method.eq_ignore_ascii_case("GET") && body.is_none() {
+        edge_read(request).await
     } else {
-        request().await?
-    };
+        request().await
+    }
+}
 
+async fn read_api_response(response: reqwest::Response) -> Result<Value, String> {
+    let status = response.status().as_u16();
+    if matches!(status, 401 | 403) {
+        return Err("401".to_string());
+    }
+    if !response.status().is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    let text = response.text().await.map_err(|error| err_text(&error))?;
+    if text.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|_| "服务返回的数据格式异常，请稍后重试".to_string())?;
     if value.is_null() {
         return Ok(Value::Null);
     }
@@ -947,6 +1040,38 @@ async fn fetch_media(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_account_requests_stay_on_existing_trusted_origins() {
+        assert_eq!(
+            direct_account_method(DEFAULT_BASE, "POST", "/api/account/loginByPassword"),
+            Some(reqwest::Method::POST)
+        );
+        assert_eq!(
+            direct_account_method(DEFAULT_BASE, "GET", "/api/account/me"),
+            Some(reqwest::Method::GET)
+        );
+        for origin in ["https://huangguoai.io", "https://mirror.example"] {
+            assert!(
+                direct_account_method(origin, "POST", "/api/account/loginByPassword").is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn direct_catalog_excludes_account_mutations_and_playback() {
+        assert!(is_public_catalog_read("GET", "/api/videos?page=1&size=1"));
+        assert!(is_public_catalog_read("GET", "/api/search?q=test"));
+        assert!(is_public_catalog_read("GET", "/api/videos/7"));
+        assert!(is_public_catalog_read("GET", "/api/videos/7/comments?ep=1"));
+        assert!(!is_public_catalog_read("POST", "/api/videos"));
+        assert!(!is_public_catalog_read(
+            "GET",
+            "/api/videos/category/../account"
+        ));
+        assert!(!is_public_catalog_read("GET", "/api/videos/7/play?ep=1"));
+        assert!(!is_public_catalog_read("GET", "/api/account/me"));
+    }
 
     #[tokio::test]
     async fn bounded_media_rejects_known_oversize_before_reading_and_accepts_exact_limit() {

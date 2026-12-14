@@ -1,5 +1,5 @@
 import { IOSHeaderButton } from "./IOSHeaderButton";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, hostOf, isIos, isMobile, type LineItem, type LineProbe, type LineState } from "../api";
 import { useStore } from "../store";
 import { CompactAction, ErrorStatus, Modal, Sheet } from "./ui";
@@ -36,7 +36,8 @@ function Row({ item, current, probe, busy, disabled, onPick, onProbe }: {
 
 /* iOS shares full-page chrome; other platforms retain their existing surface. */
 export default function LinePicker({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { toast, onLineChanged } = useStore();
+  const { toast, onLineChanged, user } = useStore();
+  const probeRevision = useRef(0);
   const [state, setState] = useState<LineState | null>(null);
   const [stateLoading, setStateLoading] = useState(true);
   const [stateFailed, setStateFailed] = useState(false);
@@ -48,7 +49,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
   const [suggested, setSuggested] = useState<LineProbe | null>(null);
   const [switching, setSwitching] = useState("");
   useToastFeedback(stateFailed ? "固定线路读取失败" : "", open);
-  useToastFeedback(mirrorErr && mirrorErr !== "镜像线路获取失败" ? `镜像线路获取失败：${mirrorErr}` : mirrorErr, open);
+  useToastFeedback(mirrorErr ? "镜像线路获取失败" : "", open);
 
   const readState = async () => {
     setStateLoading(true);
@@ -63,6 +64,9 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
   };
 
   const readMirrors = async () => {
+    ++probeRevision.current;
+    setProbing("");
+    setProbes({});
     setLoadingMirrors(true);
     setMirrorErr("");
     setSuggested(null);
@@ -80,21 +84,34 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
   /* 镜像线路只在用户点开「线路」后才去拉，拉过一次就留在内存里，可手动刷新 */
   useEffect(() => {
     if (!open) return;
+    setSuggested(null);
+    setProbing("");
     void readState();
     if (mirrors === null) void readMirrors();
+    return () => { ++probeRevision.current; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   const probe = async (list: LineItem[], key: string) => {
     if (!list.length) return;
+    const revision = ++probeRevision.current;
+    setSuggested(null);
     setProbing(key);
     try {
       const res = await api.lineProbe(list.map((x) => x.url));
+      if (revision !== probeRevision.current) return;
       if (key === "quick") {
-        const options = res.filter((r) => r.ok && r.url !== state?.base);
-        const best = options.sort((a, b) => a.ms - b.ms)[0];
-        setSuggested(best ?? null);
-        if (!best) toast("这次检测没找到可用的备用线路，可尝试单独检测其他镜像", "info");
+        const current = res.find(r => r.url === state?.base && r.ok);
+        const available = res.filter(r => r.ok && r.url !== state?.base);
+        const loginRoutes = new Set(list.filter(item => item.supports_login).map(item => item.url));
+        const preferred = user ? available.filter(r => loginRoutes.has(r.url)) : available;
+        const best = (preferred.length ? preferred : available).sort((a, b) => a.ms - b.ms)[0];
+        // A single timing sample should not displace a working line for a small gain.
+        const keepCurrent = current && (!best || best.ms >= current.ms * 0.8 ||
+          (user && !loginRoutes.has(best.url)));
+        if (keepCurrent) toast("当前线路可用", "info");
+        else if (best) setSuggested(best);
+        else toast("暂无线路通过检测", "info");
       }
       setProbes((p) => {
         const next = { ...p };
@@ -102,9 +119,9 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         return next;
       });
     } catch (e) {
-      toast((e as Error).message || "检测失败", "info");
+      if (revision === probeRevision.current) toast((e as Error).message || "检测失败", "info");
     } finally {
-      setProbing("");
+      if (revision === probeRevision.current) setProbing("");
     }
   };
 
@@ -115,7 +132,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
       const next = await api.lineSet(url);
       if (next !== state?.base) onLineChanged();
       setState((s) => (s ? { ...s, base: next } : s));
-      toast(`线路已切换到 ${hostOf(next)}，跨站点需重新登录`, "ok");
+      onClose();
     } catch (e) {
       toast((e as Error).message || "切换失败", "info");
     } finally {
@@ -127,16 +144,19 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
   const busyAll = !!probing || !!switching;
 
   const quickProbe = () => {
-    setSuggested(null);
-    void probe([...fixed, ...(mirrors || []).slice(0, 3)], "quick");
+    const candidates = [...fixed, ...(loadingMirrors ? [] : (mirrors || []).slice(0, 3))];
+    if (state?.base && !candidates.some(item => item.url === state.base)) {
+      candidates.push({ url: state.base });
+    }
+    void probe(candidates, "quick");
   };
 
   const body = (
     <div className="hg-ios-line-page flex flex-col min-h-0" style={isIos ? { height: "100%" } : { maxHeight: isMobile ? "74vh" : "min(72vh, 620px)" }}>
       {isIos && <IOSPageBar label="线路" overlay hidden={!open} onBack={onClose} endAction={
-        <IOSHeaderButton type="button" aria-label="查找可用线路" onClick={quickProbe} disabled={busyAll || loadingMirrors || !fixed.length}
+        <IOSHeaderButton type="button" aria-label={probing === "quick" ? "检测中" : "查找可用线路"} aria-busy={probing === "quick"} onClick={quickProbe} disabled={busyAll || stateLoading || !fixed.length}
           className="hg-ios-floating-button hg-ios-header-square grid place-items-center disabled:opacity-50">
-          <IBoltF size={16} />
+          {probing === "quick" ? <span className="spinner block size-4" aria-hidden="true" /> : <IBoltF size={16} />}
         </IOSHeaderButton>
       }>
         <h1 className="min-w-0 flex-1 truncate text-center text-[13px] font-semibold">线路</h1>
@@ -152,20 +172,20 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
 
       <div className="hg-ios-browse-content flex-1 scroll-y px-3 pb-4">
         {!isIos && <div className="mb-2 rounded-(--r-md) bg-s2 px-3 py-2.5">
-          <CompactAction onClick={quickProbe} disabled={busyAll || loadingMirrors || !fixed.length}>
-            {probing === "quick" ? "正在检测…" : "找可用线路"}
+          <CompactAction onClick={quickProbe} disabled={busyAll || stateLoading || !fixed.length}>
+            {probing === "quick" ? "检测中…" : "找可用线路"}
           </CompactAction>
         </div>}
-        {probing === "quick" && <p role="status" className="mb-2 text-xs text-mut">正在检测可用线路…</p>}
+        <span role="status" className="sr-only">{probing === "quick" ? "检测中" : ""}</span>
         {suggested && suggested.url !== state?.base && (
           <div className="hg-ios-content-card mb-2 flex items-center gap-2 rounded-(--r-md) bg-s2 px-3 py-2">
-            <span className="min-w-0 flex-1 truncate text-[12px] text-on">可用：{hostOf(suggested.url)}</span>
+            <span className="min-w-0 flex-1 truncate text-[12px] text-on">{hostOf(suggested.url)}</span>
+            {user && <span className="text-xs text-mut">切换后将退出登录</span>}
             <CompactAction onClick={() => void pick(suggested.url)} disabled={busyAll}>切换线路</CompactAction>
           </div>
         )}
         <div className="flex items-center gap-2 px-1 mt-1 mb-1.5">
           <span className="text-[10.5px] font-semibold text-dim tracking-wide">固定线路</span>
-          <span className="text-[10px] text-dim">可检测后切换</span>
           <CompactAction onClick={() => probe(fixed, "fixed")} disabled={busyAll || !fixed.length} className="ml-auto">
             {probing === "fixed" ? "检测中…" : "全部检测"}
           </CompactAction>
@@ -174,14 +194,14 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
         <div className="hg-ios-grouped-list rounded-(--r-md) bg-s2 divide-y divide-s3 overflow-hidden">
           {fixed.map((it) => (
             <Row key={it.url} item={it} current={state?.base === it.url} probe={probes[it.url]}
-              busy={probing === it.url} disabled={busyAll} onPick={pick} onProbe={(u) => probe([{ url: u }], u)} />
+              busy={probing === it.url || probing === "quick" || probing === "fixed"} disabled={busyAll} onPick={pick} onProbe={(u) => probe([{ url: u }], u)} />
           ))}
           {!fixed.length && !stateFailed && <div className="px-3.5 py-3 text-[11px] text-mut">{stateLoading ? "读取中…" : "没有可用的固定线路"}</div>}
         </div>
 
         <div className="flex items-center gap-2 px-1 mt-4 mb-1.5">
           <span className="text-[10.5px] font-semibold text-dim tracking-wide">镜像线路</span>
-          <span className="text-[10px] text-dim">一般可直连 · 仅游客浏览</span>
+          <span className="text-[10px] text-dim">仅游客浏览</span>
           <CompactAction onClick={() => { void readMirrors(); }} disabled={loadingMirrors} className="ml-auto">
             <IRefresh size={12} aria-hidden="true" />{loadingMirrors ? "获取中…" : "刷新"}
           </CompactAction>
@@ -194,9 +214,9 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
           {!loadingMirrors && !mirrorErr && mirrors?.length === 0 && (
             <div className="px-3.5 py-3 text-[11px] text-mut">地址发布页里没有可用的镜像地址</div>
           )}
-          {!loadingMirrors && (mirrors || []).map((it) => (
+          {!loadingMirrors && (mirrors || []).map((it, index) => (
             <Row key={it.url} item={it} current={state?.base === it.url} probe={probes[it.url]}
-              busy={probing === it.url} disabled={busyAll} onPick={pick} onProbe={(u) => probe([{ url: u }], u)} />
+              busy={probing === it.url || probing === "mirrors" || (probing === "quick" && index < 3)} disabled={busyAll} onPick={pick} onProbe={(u) => probe([{ url: u }], u)} />
           ))}
         </div>
         {!loadingMirrors && !!mirrors?.length && (

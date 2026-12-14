@@ -100,6 +100,23 @@ try {
     await update({ curId: 2 });
     assert(plays.filter((id) => id === 1).length === 2 && plays.filter((id) => id === 2).length === 1, "invalidation cleared an unrelated source");
   });
+  await test("retained URLs expire only on reselection", async ({ update, source, plays }) => {
+    await update();
+    const url = source().playUrl;
+    Date.now = () => originalNow() + 31_000;
+    await update();
+    assert(source().playUrl === url && plays.length === 1, "expiry interrupted playback");
+    await update({ curId: 2 });
+    await update({ curId: 1 });
+    assert(plays.join() === "1,2,1", "reselected stale address");
+  });
+  await test("stream reuse is bounded and isolated by line and account", async ({ update, plays }) => {
+    for (let curId = 1; curId <= 9; curId++) await update({ curId });
+    await update({ curId: 1 });
+    await update({ accountId: 2 });
+    await update({ lineRevision: 1 });
+    assert(plays.filter(id => id === 1).length === 4, "reused evicted or foreign URL");
+  });
   await test("source failure can be retried", async ({ update, source, errors }) => {
     const play = api.play; api.play = async () => { throw new Error("fixture unavailable"); };
     await update(); assert(errors.length === 1 && !source().playUrl, "failure not reported");

@@ -125,6 +125,7 @@ static void hg_register_download_recovery(void) {
                 hg_download_log(HGLogRecoveryFinished, 0);
                 hg_finish_download_recovery(!retryPending && snapshot.failed == initial.failed);
             }];
+            recoveryTimer.tolerance = 0.1;
             [NSRunLoop.mainRunLoop addTimer:recoveryTimer forMode:NSRunLoopCommonModes];
         }];
 }
@@ -187,8 +188,11 @@ void hg_register_download_launch(void) {
         return;
     }
     if (!self.task) return;
-    self.task.progress.totalUnitCount = (int64_t)((completed + snapshot.remaining) * 1000);
-    self.task.progress.completedUnitCount = (int64_t)(completed * 1000 + snapshot.progress);
+    NSProgress *progress = self.task.progress;
+    int64_t total = (int64_t)((completed + snapshot.remaining) * 1000);
+    int64_t done = (int64_t)(completed * 1000 + snapshot.progress);
+    if (progress.totalUnitCount != total) progress.totalUnitCount = total;
+    if (progress.completedUnitCount != done) progress.completedUnitCount = done;
     if (self.previousRemaining != snapshot.remaining) {
         self.previousRemaining = snapshot.remaining;
         [self.task updateTitle:@"HGViewer 后台下载"
@@ -263,6 +267,7 @@ static void hg_request_lease(void) {
     current.timer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *timer) {
         [weakCurrent update];
     }];
+    current.timer.tolerance = 0.1;
     [NSRunLoop.mainRunLoop addTimer:current.timer forMode:NSRunLoopCommonModes];
 
     BGContinuedProcessingTaskRequest *request = [[BGContinuedProcessingTaskRequest alloc]

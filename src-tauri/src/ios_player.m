@@ -106,7 +106,10 @@ static bool RecordFirstReady(_Atomic(int64_t) *time, CFTimeInterval start) {
     }
 }
 
-- (void)dealloc { [self stopStartupObservers]; }
+- (void)dealloc {
+    [self stopStartupObservers];
+    if (_endObserver) [NSNotificationCenter.defaultCenter removeObserver:_endObserver];
+}
 @end
 
 static char playerKey, tokenKey, warmAssetsKey, standbyKey, standbyStatusContext;
@@ -118,7 +121,6 @@ static const NSUInteger HGStandbyLimit = 2;
 @property(nonatomic, strong) NSURL *url;
 @property(nonatomic, strong) AVURLAsset *asset;
 @property(nonatomic, strong) AVPlayer *player;
-@property(nonatomic, strong) id backgroundObserver;
 @property(nonatomic) uint64_t owner;
 @property(nonatomic) BOOL observing;
 @property(nonatomic) BOOL started;
@@ -157,6 +159,34 @@ static void CancelAllStandbys(WKWebView *web) {
     NSArray<HGStandbyPlayer *> *candidates = Standbys(web);
     objc_setAssociatedObject(web, &standbyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     for (HGStandbyPlayer *candidate in candidates) [candidate.player cancelPendingPrerolls];
+}
+
+// One observer per WebView. Adopted items no longer belong to either pool.
+@interface HGPreloadObserver : NSObject
+@property(nonatomic, weak) WKWebView *web;
+@end
+
+@implementation HGPreloadObserver
+- (void)discard:(NSNotification *)note {
+    WKWebView *web = self.web;
+    if (!web) return;
+    CancelAllStandbys(web);
+    NSMutableDictionary *assets = objc_getAssociatedObject(web, &warmAssetsKey);
+    for (AVURLAsset *asset in assets.allValues) [asset cancelLoading];
+    [assets removeAllObjects];
+}
+- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
+@end
+
+static void ObservePreloadPressure(WKWebView *web) {
+    static char observerKey;
+    if (objc_getAssociatedObject(web, &observerKey)) return;
+    HGPreloadObserver *observer = [HGPreloadObserver new];
+    observer.web = web;
+    objc_setAssociatedObject(web, &observerKey, observer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    for (NSString *name in @[UIApplicationDidEnterBackgroundNotification, UIApplicationDidReceiveMemoryWarningNotification]) {
+        [NSNotificationCenter.defaultCenter addObserver:observer selector:@selector(discard:) name:name object:nil];
+    }
 }
 
 static void ExpireStandby(WKWebView *web, HGStandbyPlayer *standby, NSTimeInterval after) {
@@ -231,7 +261,6 @@ static void ExpireStandby(WKWebView *web, HGStandbyPlayer *standby, NSTimeInterv
         [self.player removeObserver:self forKeyPath:@"status" context:&standbyStatusContext];
         [self.player.currentItem removeObserver:self forKeyPath:@"status" context:&standbyStatusContext];
     }
-    if (self.backgroundObserver) [NSNotificationCenter.defaultCenter removeObserver:self.backgroundObserver];
 }
 @end
 
@@ -244,7 +273,10 @@ static void ClosePlayer(WKWebView *web) {
     [view.player pause];
     [view.player.currentItem cancelPendingSeeks];
     if (view.endObserver) [NSNotificationCenter.defaultCenter removeObserver:view.endObserver];
+    view.endObserver = nil;
     ((AVPlayerLayer *)view.layer).player = nil;
+    [view.player replaceCurrentItemWithPlayerItem:nil];
+    view.player = nil;
     [view.slideBackdrop removeFromSuperview];
     [view removeFromSuperview];
     objc_setAssociatedObject(web, &playerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -358,6 +390,8 @@ static NSURL *PlaybackURL(const char *source, BOOL local) {
 
 void hg_player_preload(void *rawWeb, const char *source, bool local) {
     WKWebView *web = (__bridge WKWebView *)rawWeb;
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    ObservePreloadPressure(web);
     NSURL *url = PlaybackURL(source, local);
     if (!url) return;
     NSMutableDictionary<NSURL *, AVURLAsset *> *assets = objc_getAssociatedObject(web, &warmAssetsKey);
@@ -374,8 +408,12 @@ void hg_player_preload(void *rawWeb, const char *source, bool local) {
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
     assets[url] = asset;
     [asset loadValuesAsynchronouslyForKeys:@[@"playable"] completionHandler:nil];
+    __weak AVURLAsset *weakAsset = asset;
+    __weak NSMutableDictionary *weakAssets = assets;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (assets[url] == asset) {
+        AVURLAsset *asset = weakAsset;
+        NSMutableDictionary *assets = weakAssets;
+        if (asset && assets[url] == asset) {
             [asset cancelLoading];
             [assets removeObjectForKey:url];
         }
@@ -416,16 +454,7 @@ void hg_player_prepare_standby(void *rawWeb, uint64_t owner, const char *source)
     standby.owner = owner;
     standby.asset = asset;
     [candidates addObject:standby];
-    __weak WKWebView *weakWeb = web;
-    __weak HGStandbyPlayer *weakStandby = standby;
-    standby.backgroundObserver = [NSNotificationCenter.defaultCenter
-        addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue
-        usingBlock:^(__unused NSNotification *note) {
-            WKWebView *currentWeb = weakWeb;
-            HGStandbyPlayer *candidate = weakStandby;
-            if (currentWeb && candidate && [Standbys(currentWeb) containsObject:candidate])
-                CancelAllStandbys(currentWeb);
-        }];
+    ObservePreloadPressure(web);
     ExpireStandby(web, standby, HGStandbyLifetime);
     StartNextStandby(web);
 }

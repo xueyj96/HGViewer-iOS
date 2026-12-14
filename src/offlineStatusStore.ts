@@ -24,11 +24,12 @@ export function createOfflineStatusStore(read: () => Promise<OfflineState>, sche
     listeners.forEach((listener) => listener());
   };
 
-  function readLatest(): Promise<void> {
+  function readLatest(automatic = false): Promise<void> {
+    if (automatic && (!readers || document.hidden)) return Promise.resolve();
     if (inFlight) {
       // A mutation invalidates a read already sent to native. Wait for it, then read anew.
       return inFlight.revision === revision ? inFlight.promise
-        : inFlight.promise.catch(() => {}).then(readLatest);
+        : inFlight.promise.catch(() => {}).then(() => readLatest(automatic));
     }
     const requestRevision = revision;
     const promise = Promise.resolve().then(read).then((state) => {
@@ -45,14 +46,37 @@ export function createOfflineStatusStore(read: () => Promise<OfflineState>, sche
     return promise;
   }
 
-  async function poll() {
+  function cancelTimer() {
+    if (timer !== undefined) scheduler.clear(timer);
     timer = undefined;
+  }
+
+  function schedule() {
+    cancelTimer();
+    if (!readers || document.hidden) return;
+    const active = snapshot.state?.jobs.some(job => job.running || job.queued);
+    const delay = snapshot.readError ? 1800 : active ? 700 : 6000;
+    timer = scheduler.set(poll, delay);
+  }
+
+  function poll() {
+    cancelTimer();
+    if (!readers || document.hidden || polling) return;
     polling = true;
-    await readLatest().catch(() => {});
-    polling = false;
-    if (!readers) return;
-    const activeJob = !snapshot.readError && snapshot.state?.jobs.some((job) => job.running || job.queued);
-    timer = scheduler.set(() => { void poll(); }, activeJob ? 700 : 1800);
+    void readLatest(true).catch(() => {}).finally(() => {
+      polling = false;
+      schedule();
+    });
+  }
+
+  function visibilityChanged() {
+    cancelTimer();
+    if (document.hidden) {
+      ++revision;
+    } else {
+      // Join a pending native read only after invalidating its pre-background result.
+      void readLatest(true).catch(() => {}).finally(schedule);
+    }
   }
 
   return {
@@ -64,18 +88,20 @@ export function createOfflineStatusStore(read: () => Promise<OfflineState>, sche
     /** Call after a native mutation, or for an explicit retry; never reuse a pre-mutation read. */
     refresh() {
       ++revision;
-      return readLatest();
+      return readLatest().finally(schedule);
     },
     retain() {
-      ++readers;
-      if (!polling && timer === undefined) void poll();
+      if (++readers === 1) {
+        document.addEventListener("visibilitychange", visibilityChanged);
+        poll();
+      }
       let released = false;
       return () => {
         if (released) return;
         released = true;
-        if (--readers === 0 && timer !== undefined) {
-          scheduler.clear(timer);
-          timer = undefined;
+        if (--readers === 0) {
+          document.removeEventListener("visibilitychange", visibilityChanged);
+          cancelTimer();
         }
       };
     },

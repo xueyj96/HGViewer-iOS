@@ -346,7 +346,7 @@ pub async fn api_category(
     sort: Option<String>,
 ) -> Result<Value, String> {
     let sort = match sort.as_deref() {
-        Some("popular") => "popular",
+        Some("popular") => "hot",
         _ => "new",
     };
     state

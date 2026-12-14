@@ -8,7 +8,6 @@ import type { VideoCard } from "../types";
 import { useStore } from "../store";
 import { CompactAction, LoadingStatus } from "../components/ui";
 import { ISearch, IVol, IVolMute } from "../icons";
-import { useToastFeedback } from "../components/useToastFeedback";
 
 export default function Home({ active, bottomInset }: { active: boolean; bottomInset: number }) {
   const { muted, setMuted, setTab, toast, fs } = useStore();
@@ -19,7 +18,6 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
   const [initialError, setInitialError] = useState("");
   const [done, setDone] = useState(false);
   const loadingRef = useRef(false);
-  useToastFeedback(initialError, active);
 
   const load = useCallback(async (p: number) => {
     if (loadingRef.current || done) return;
@@ -57,6 +55,7 @@ export default function Home({ active, bottomInset }: { active: boolean; bottomI
       ) : initialError || done ? (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center text-white">
           {!initialError && <p role="status" className="text-sm text-white/80">暂时没有可播放的内容</p>}
+          {initialError && <p role="alert" className="max-w-72 text-[13px] leading-5 text-white/85 [overflow-wrap:anywhere]">{initialError}</p>}
           {initialError && <div className={`flex flex-wrap justify-center ${isIos ? "gap-1" : "gap-2"}`}>
             {isIos ? <>
               <CompactAction tone="neutral" onClick={() => void load(1)}>重试</CompactAction>

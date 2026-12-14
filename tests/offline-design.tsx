@@ -48,6 +48,7 @@ const offlineState: OfflineState = {
   jobs: [],
 };
 
+let statusPayload = offlineState;
 let statusReads = 0;
 let manualRefreshCalls = 0;
 let offlineShowAuthor: { id: number; name: string } | undefined;
@@ -63,7 +64,7 @@ const originalOfflineStatus = api.offlineStatus;
 browser.__TAURI_INTERNALS__ = {
   invoke: async (command) => {
     if (command === "app_boot") return { user: null, strict_security: true };
-    if (command === "offline_status") { statusReads++; return offlineState; }
+    if (command === "offline_status") { statusReads++; return statusPayload; }
     if (command === "offline_show") return { episodes: [1], cover: false, ...(offlineShowAuthor ? { author: offlineShowAuthor } : {}) };
     if (command === "offline_refresh_show") {
       manualRefreshCalls++;
@@ -196,6 +197,34 @@ await run("successful shared metadata refresh can update cache status while its 
   await flush();
   check(statusReads > before, "successful shared metadata update did not refresh offline status while hidden");
   check(toastSnapshot.length === 0, "successful background metadata update produced an error toast");
+});
+
+await run("download detail combines the cover and progress without repeating the title or count", async () => {
+  const title = "离线剧集测试";
+  const bytes = 265 * 1048576;
+  statusPayload = {
+    ...offlineState, bytes,
+    items: [{ ...offlineState.items[0], title, bytes }],
+    shows: { 41: { ...offlineState.shows[41], cover: true, episodes: [1, 2, 3, 4, 5] } },
+    jobs: [{ id: 41, title, ep: 2, done: 1, total: 5, message: "", running: true,
+      paused: false, queued: false, stopping: false, bytes_per_second: 1048576 }],
+  };
+  try {
+    await render(<OfflineLibrary id={41} title={title} titleInHeader />);
+    const summary = container.querySelector<HTMLElement>('section[aria-label="缓存信息"]')!;
+    const button = summary?.querySelector<HTMLButtonElement>('button[aria-label="暂停下载"]');
+    check(summary?.querySelector("img") && button && !button.disabled, "cover and enabled pause do not share the summary card");
+    check(summary.textContent?.match(/1 \/ 5/g)?.length === 1, "visible download count is repeated");
+    check(!container.textContent?.includes(title), "the title from the header is repeated in the body");
+    check(summary.textContent?.includes("1.0 MB/s") && summary.textContent?.includes("265 MB"),
+      "summary lost speed or storage size");
+    const hit = button!.getBoundingClientRect();
+    check(hit.width >= 44 && hit.height >= 44, "pause hit target is smaller than 44 points");
+    check(summary.scrollWidth <= summary.clientWidth + 1, "download details overflow the summary");
+    await window.__captureOfflineDesign?.("download-summary");
+  } finally {
+    statusPayload = offlineState;
+  }
 });
 
 api.offlineShow = originalOfflineShow;
